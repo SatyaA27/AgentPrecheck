@@ -19,6 +19,8 @@ import sys
 SCHEMA = "agentprecheck.trace-diagnostics.v1"
 MAX_BYTES = 16 * 1024 * 1024
 MAX_SPANS = 10_000
+MAX_LINES = 10_000
+MAX_CONTAINER = 20_000
 MAX_VALUE = 2**80
 MAX_TEXT = 1024
 STATUS_FIELDS = (
@@ -116,7 +118,41 @@ def metric(value, expected, latency=False):
     return row
 
 
+def validate_locations(locations, evidence, traces):
+    object_with(locations, (str(i) for i in evidence))
+    aliases = {f"trace-{i:03d}" for i in range(1, traces + 1)}
+    previous = (0, 0, 0, 0)
+    previous_line = None
+    for index in sorted(evidence):
+        loc = object_with(
+            locations[str(index)],
+            ("trace_alias", "batch", "line", "resource", "scope", "span"),
+        )
+        require(fixed_text(loc["trace_alias"]) in aliases)
+        batch = count(loc["batch"], MAX_LINES)
+        resource = count(loc["resource"], MAX_CONTAINER)
+        scope = count(loc["scope"], MAX_CONTAINER)
+        span = count(loc["span"], index)
+        require(min(batch, resource, scope, span) > 0)
+        position = (batch, resource, scope, span)
+        require(position > previous)
+        line = loc["line"]
+        if line is None:
+            require(batch == 1)
+        else:
+            require(count(line, MAX_LINES) >= batch)
+        if previous[0]:
+            require((line is None) == (previous_line is None))
+            if batch == previous[0]:
+                require(line == previous_line)
+            else:
+                require(line - previous_line >= batch - previous[0])
+        previous, previous_line = position, line
+
+
 def validate(value):
+    require(type(value) is dict)
+    located = "evidence_locations" in value
     v = object_with(
         value,
         (
@@ -130,7 +166,8 @@ def validate(value):
             "operation_status",
             "notes",
             "reason",
-        ),
+        )
+        + (("evidence_locations",) if located else ()),
     )
     require(v["schema_version"] == SCHEMA)
     require(type(v["status"]) is str and v["status"] in ("DIAGNOSTIC_ONLY", "BLOCKED"))
@@ -179,7 +216,8 @@ def validate(value):
                 "argument_comparable_spans",
                 "evidence",
                 "latency",
-            ),
+            )
+            + (("evidence_error_ordinals",) if located else ()),
         )
         alias = t["tool_alias"]
         require(
@@ -204,6 +242,11 @@ def validate(value):
         for index in evidence:
             require(count(index, spans) > 0 and index not in all_evidence)
             all_evidence.add(index)
+        if located:
+            errors = t["evidence_error_ordinals"]
+            require(type(errors) is list and len(errors) == t["reported_error_spans"])
+            require(all(type(i) is int for i in errors))
+            require(errors == sorted(set(errors)) and set(errors) <= set(evidence))
         metric(t["latency"], n, latency=True)
     require(observed == known)
     require(all(known_status[f] <= tools[f] for f in STATUS_FIELDS))
@@ -239,6 +282,9 @@ def validate(value):
             previous = ordinal
     require(operations["model_spans"]["observed_spans"] == clients + excluded)
     require(operation_total + tool_spans == genai)
+    if located:
+        require(v["status"] == "DIAGNOSTIC_ONLY")
+        validate_locations(v["evidence_locations"], all_evidence, traces)
     notes = v["notes"]
     require(type(notes) is list and len(notes) <= 64)
     for note in notes:
@@ -453,6 +499,24 @@ else:
 PY"""
 
 
+def evidence_text(report, row):
+    errors = row.get("evidence_error_ordinals", [])
+    ordinals = row.get("evidence", errors)
+    if "evidence_locations" not in report:
+        return ", ".join(number(i) for i in ordinals)
+    errors = set(errors)
+    entries = []
+    for i in ordinals:
+        loc = report["evidence_locations"][str(i)]
+        error = " (ERROR)" if i in errors else ""
+        line = f", line {loc['line']}" if loc["line"] is not None else ""
+        entries.append(
+            f"{i}{error} · {loc['trace_alias']} · batch {loc['batch']}{line}, "
+            f"resource {loc['resource']}, scope {loc['scope']}, span {loc['span']}"
+        )
+    return " | ".join(entries)
+
+
 def page_body(v):
     status = v["status"]
     if status == "BLOCKED":
@@ -493,7 +557,7 @@ safety, permission, or release judgment has been made.</p></header>
         error_count = row["reported_error_spans"]
         operation_errors += error_count
         operation_unknown += row["unset_or_missing_status_spans"]
-        ordinals = ", ".join(number(i) for i in row["evidence_error_ordinals"])
+        ordinals = evidence_text(v, row)
         if error_count:
             error_details.append(
                 f"Reported {label.lower()} error spans: {number(error_count)}. "
@@ -612,7 +676,7 @@ safety, permission, or release judgment has been made.</p></header>
     ):
         n = t["observed_spans"]
         latency = t["latency"]
-        ev = ", ".join(number(i) for i in t["evidence"])
+        ev = evidence_text(v, t)
         comparable = t["argument_comparable_spans"]
         row_html.append(
             f'<tr><th scope="row">{escape(t["tool_alias"])}</th>'

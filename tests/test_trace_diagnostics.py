@@ -167,6 +167,7 @@ def test_reports_observed_only_and_redacts_every_raw_value():
         "repeated_argument_spans": 1,
         "argument_comparable_spans": 2,
         "evidence": [2, 3],
+        "evidence_error_ordinals": [3],
         "latency": {
             "recorded_spans": 2,
             "missing_spans": 0,
@@ -448,6 +449,38 @@ def jsonl(*batches):
     return b"\n".join(json.dumps(batch).encode() for batch in batches) + b"\n"
 
 
+def test_jsonl_source_locations_distinguish_same_tool_across_traces():
+    first = bundle(span(1, trace=TRACE_2, code=1))
+    second = bundle(span(2, "invoke_agent", trace=TRACE_2, code=2))
+    failed = span(1, code=2, args={"stringValue": SECRET})
+    second["resourceSpans"].append(
+        {"scopeSpans": [{"spans": []}, {"spans": [span(3, "http.request"), failed]}]}
+    )
+    raw = jsonl(first) + b" \r\n" + jsonl(second)
+    result = diag.diagnose(raw, format="jsonl")
+    assert result == diag.diagnose(raw, format="jsonl")
+    assert result["scope"]["trace_count"] == 2
+    (tool,) = result["tool_calls"]["tools"]
+    assert tool["evidence"] == [1, 4]
+    assert tool["observed_spans"] == 2
+    assert tool["reported_error_spans"] == 1
+    assert tool["repeated_name_spans"] == 0
+    assert tool["evidence_error_ordinals"] == [4]
+    assert result["evidence_locations"] == {
+        "1": dict(
+            trace_alias="trace-001", batch=1, line=1, resource=1, scope=1, span=1
+        ),
+        "2": dict(
+            trace_alias="trace-001", batch=2, line=3, resource=1, scope=1, span=1
+        ),
+        "4": dict(
+            trace_alias="trace-002", batch=2, line=3, resource=2, scope=2, span=2
+        ),
+    }
+    for private in (TRACE_1, TRACE_2, SECRET, failed["spanId"]):
+        assert private not in json.dumps(result)
+
+
 def test_jsonl_explicit_batches_global_hierarchy_and_order(tmp_path):
     first = bundle(
         span(1, "invoke_agent", code=2), span(2, parent=1, args={"stringValue": SECRET})
@@ -466,7 +499,12 @@ def test_jsonl_explicit_batches_global_hierarchy_and_order(tmp_path):
     raw = jsonl(first) + b"\r\n  \n" + jsonl(second)
     merged = {"resourceSpans": first["resourceSpans"] + second["resourceSpans"]}
     result = diag.diagnose(raw, format="jsonl")
-    assert result == diag.diagnose(json.dumps(merged).encode())
+    single = diag.diagnose(json.dumps(merged).encode())
+    assert single.pop("evidence_locations")["3"] == dict(
+        trace_alias="trace-001", batch=1, line=None, resource=2, scope=1, span=1
+    )
+    assert result["evidence_locations"]["3"]["line"] == 4
+    assert result == {**single, "evidence_locations": result["evidence_locations"]}
     assert result["scope"]["missing_parent_count"] == 0
     assert result["tool_calls"]["tools"][0]["repeated_argument_spans"] == 1
     assert result["operation_status"]["agent_spans"]["evidence_error_ordinals"] == [1]

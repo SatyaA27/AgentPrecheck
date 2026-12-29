@@ -146,6 +146,45 @@ def test_real_zero_and_missing_are_distinct(report):
     assert "release not authorized" in html
 
 
+def test_evidence_locations_match_ordinals_and_only_allow_safe_fields(report):
+    tool = report["tool_calls"]["tools"][0]
+    tool["evidence_error_ordinals"] = [4]
+    locations = report["evidence_locations"] = {
+        str(i): dict(
+            trace_alias="trace-001", batch=1, line=2, resource=1, scope=1, span=i
+        )
+        for i in (2, 4, 5)
+    }
+    html = view.render(report)
+    assert "2 · trace-001" in html
+    assert (
+        "4 (ERROR) · trace-001 · batch 1, line 2, resource 1, scope 1, span 4" in html
+    )
+    assert "5 (ERROR) · trace-001" in html
+
+    for change in (
+        {"trace_alias": "PRIVATE"},
+        {"trace_alias": "trace-002"},
+        {"traceId": "PRIVATE"},
+        {"line": 3},
+        {"batch": 0},
+        {"resource": True},
+        {"scope": view.MAX_CONTAINER + 1},
+        {"span": 2},
+    ):
+        invalid = copy.deepcopy(report)
+        invalid["evidence_locations"]["4"].update(change)
+        with pytest.raises(ValueError):
+            view.render(invalid)
+    tool["evidence_error_ordinals"] = [5]  # Model error, not tool evidence.
+    with pytest.raises(ValueError):
+        view.render(report)
+    tool["evidence_error_ordinals"] = [4]
+    del locations["5"]
+    with pytest.raises(ValueError):
+        view.render(report)
+
+
 def test_nested_ambiguity_can_withhold_total_even_with_complete_coverage(report):
     report["model_calls"]["input_tokens"] = tokens(2, 0, None)
     report["tool_calls"]["tools"][0]["latency"] = latency(2, 0, None, 1, 2)
