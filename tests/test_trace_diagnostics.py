@@ -449,6 +449,24 @@ def jsonl(*batches):
     return b"\n".join(json.dumps(batch).encode() for batch in batches) + b"\n"
 
 
+def test_unnamed_tool_error_has_a_location_without_a_tool_alias():
+    raw = (
+        jsonl(bundle(span(1, name=None, code=1)))
+        + b"\n"
+        + jsonl(bundle(span(2, name=None, code=2, args={"stringValue": SECRET})))
+    )
+    result = diag.diagnose(raw, format="jsonl")
+    tools = result["tool_calls"]
+    assert tools["reported_error_spans"] == 1
+    assert tools["unknown_name_spans"] == 2
+    assert tools["tools"] == []
+    assert tools["unknown_name_error_ordinals"] == [2]
+    assert result["evidence_locations"] == {
+        "2": dict(trace_alias="trace-001", batch=2, line=3, resource=1, scope=1, span=1)
+    }
+    assert SECRET not in json.dumps(result)
+
+
 def test_jsonl_source_locations_distinguish_same_tool_across_traces():
     first = bundle(span(1, trace=TRACE_2, code=1))
     second = bundle(span(2, "invoke_agent", trace=TRACE_2, code=2))

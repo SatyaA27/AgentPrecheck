@@ -150,6 +150,15 @@ def validate_locations(locations, evidence, traces):
         previous, previous_line = position, line
 
 
+def collect_error_ordinals(ordinals, expected, spans, all_evidence):
+    require(type(ordinals) is list and len(ordinals) == expected)
+    previous = 0
+    for ordinal in ordinals:
+        require(count(ordinal, spans) > previous and ordinal not in all_evidence)
+        all_evidence.add(ordinal)
+        previous = ordinal
+
+
 def validate(value):
     require(type(value) is dict)
     located = "evidence_locations" in value
@@ -182,6 +191,8 @@ def validate(value):
     count(scope["missing_parent_count"], spans)
     coverage = object_with(v["coverage"], COVERAGE_FIELDS)
     require(all(x == "UNKNOWN" for x in coverage.values()))
+    require(type(v["tool_calls"]) is dict)
+    has_unnamed_errors = located and "unknown_name_error_ordinals" in v["tool_calls"]
     tools = object_with(
         v["tool_calls"],
         (
@@ -190,7 +201,8 @@ def validate(value):
             "unknown_name_spans",
             *STATUS_FIELDS,
             "tools",
-        ),
+        )
+        + (("unknown_name_error_ordinals",) if has_unnamed_errors else ()),
     )
     tool_spans = count(tools["observed_spans"], genai)
     known = count(tools["known_name_spans"], tool_spans)
@@ -250,6 +262,18 @@ def validate(value):
         metric(t["latency"], n, latency=True)
     require(observed == known)
     require(all(known_status[f] <= tools[f] for f in STATUS_FIELDS))
+    if located:
+        unnamed_errors = (
+            tools["reported_error_spans"] - known_status["reported_error_spans"]
+        )
+        require(has_unnamed_errors == (unnamed_errors > 0))
+        if unnamed_errors:
+            collect_error_ordinals(
+                tools["unknown_name_error_ordinals"],
+                unnamed_errors,
+                spans,
+                all_evidence,
+            )
     models = object_with(
         v["model_calls"],
         (
@@ -273,13 +297,12 @@ def validate(value):
         n = count(row["observed_spans"], genai)
         operation_total += n
         statuses(row, n)
-        evidence = row["evidence_error_ordinals"]
-        require(type(evidence) is list and len(evidence) == row["reported_error_spans"])
-        previous = 0
-        for ordinal in evidence:
-            require(count(ordinal, spans) > previous and ordinal not in all_evidence)
-            all_evidence.add(ordinal)
-            previous = ordinal
+        collect_error_ordinals(
+            row["evidence_error_ordinals"],
+            row["reported_error_spans"],
+            spans,
+            all_evidence,
+        )
     require(operations["model_spans"]["observed_spans"] == clients + excluded)
     require(operation_total + tool_spans == genai)
     if located:
@@ -499,9 +522,9 @@ else:
 PY"""
 
 
-def evidence_text(report, row):
-    errors = row.get("evidence_error_ordinals", [])
-    ordinals = row.get("evidence", errors)
+def evidence_text(report, errors, ordinals=None):
+    if ordinals is None:
+        ordinals = errors
     if "evidence_locations" not in report:
         return ", ".join(number(i) for i in ordinals)
     errors = set(errors)
@@ -557,7 +580,7 @@ safety, permission, or release judgment has been made.</p></header>
         error_count = row["reported_error_spans"]
         operation_errors += error_count
         operation_unknown += row["unset_or_missing_status_spans"]
-        ordinals = evidence_text(v, row)
+        ordinals = evidence_text(v, row["evidence_error_ordinals"])
         if error_count:
             error_details.append(
                 f"Reported {label.lower()} error spans: {number(error_count)}. "
@@ -676,7 +699,7 @@ safety, permission, or release judgment has been made.</p></header>
     ):
         n = t["observed_spans"]
         latency = t["latency"]
-        ev = evidence_text(v, t)
+        ev = evidence_text(v, t.get("evidence_error_ordinals", []), t["evidence"])
         comparable = t["argument_comparable_spans"]
         row_html.append(
             f'<tr><th scope="row">{escape(t["tool_alias"])}</th>'
@@ -702,6 +725,9 @@ safety, permission, or release judgment has been made.</p></header>
         if row_html
         else "<p>No named tool spans are available for this breakdown.</p>"
     )
+    if "unknown_name_error_ordinals" in tools:
+        unnamed = evidence_text(v, tools["unknown_name_error_ordinals"])
+        tool_table = f"<p>Unnamed tool errors: {escape(unnamed)}</p>" + tool_table
     return f"""
 <header>
 <p class="eyebrow">AgentPrecheck / Diagnostics</p>

@@ -545,13 +545,17 @@ def tool_inventory(spans, by_id):
                 ),
             }
         )
-    return {
+    inventory = {
         "observed_spans": len(tools),
         "known_name_spans": len(known),
         "unknown_name_spans": len(tools) - len(known),
         **status_counts(tools),
         "tools": rows,
     }
+    unnamed_errors = [s.index for s in tools if s.tool_name is None and s.status == 2]
+    if unnamed_errors:
+        inventory["unknown_name_error_ordinals"] = unnamed_errors
+    return inventory
 
 
 def report_template():
@@ -611,6 +615,7 @@ def diagnose(raw, *, format="json"):
         evidence = {
             i for tool in result["tool_calls"]["tools"] for i in tool["evidence"]
         }
+        evidence.update(result["tool_calls"].get("unknown_name_error_ordinals", []))
         for row in result["operation_status"].values():
             evidence.update(row["evidence_error_ordinals"])
         result["evidence_locations"] = {str(i): locations[i] for i in sorted(evidence)}

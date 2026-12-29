@@ -42,6 +42,13 @@ of the second resource on line 3. Positions start at 1. Blank lines count
 toward JSONL line numbers but do not count as batches. A single JSON document
 has batch 1 and a null line. Trace aliases follow first appearance in the
 export. Tool rows list ordinals with a reported error in `evidence_error_ordinals`.
+If a tool reports an error without a usable name, look up its ordinal under
+`tool_calls.unknown_name_error_ordinals`. It has a location in the report
+without an invented tool alias.
+
+These fields extend the v1 report. Update older strict renderers alongside
+the parser so they accept the new fields. The updated renderer also reads
+earlier v1 reports that contain only ordinals.
 
 Inspect the span locally and keep the raw trace private. The report omits tool
 names and arguments. Compare aliases only within the same export. Investigate
