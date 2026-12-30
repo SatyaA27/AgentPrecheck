@@ -146,6 +146,74 @@ def test_real_zero_and_missing_are_distinct(report):
     assert "release not authorized" in html
 
 
+def test_evidence_locations_match_ordinals_and_only_allow_safe_fields(report):
+    tool = report["tool_calls"]["tools"][0]
+    tool["evidence_error_ordinals"] = [4]
+    locations = report["evidence_locations"] = {
+        str(i): dict(
+            trace_alias="trace-001", batch=1, line=2, resource=1, scope=1, span=i
+        )
+        for i in (2, 4, 5)
+    }
+    html = view.render(report)
+    assert "2 · trace-001" in html
+    assert (
+        "4 (ERROR) · trace-001 · batch 1, line 2, resource 1, scope 1, span 4" in html
+    )
+    assert "5 (ERROR) · trace-001" in html
+
+    for change in (
+        {"trace_alias": "PRIVATE"},
+        {"trace_alias": "trace-002"},
+        {"traceId": "PRIVATE"},
+        {"line": 3},
+        {"batch": 0},
+        {"resource": True},
+        {"scope": view.MAX_CONTAINER + 1},
+        {"span": 2},
+    ):
+        invalid = copy.deepcopy(report)
+        invalid["evidence_locations"]["4"].update(change)
+        with pytest.raises(ValueError):
+            view.render(invalid)
+    tool["evidence_error_ordinals"] = [5]  # Model error, not tool evidence.
+    with pytest.raises(ValueError):
+        view.render(report)
+    tool["evidence_error_ordinals"] = [4]
+    del locations["5"]
+    with pytest.raises(ValueError):
+        view.render(report)
+
+
+def test_unnamed_tool_errors_must_match_counts_and_distinct_locations(report):
+    tools = report["tool_calls"]
+    tools.update(
+        observed_spans=4,
+        unknown_name_spans=2,
+        reported_error_spans=3,
+        unset_or_missing_status_spans=0,
+    )
+    report["scope"]["span_count"] = report["scope"]["genai_span_count"] = 7
+    assert "Reported tool error spans: 3" in view.render(report)  # Earlier v1.
+    tools["tools"][0]["evidence_error_ordinals"] = [4]
+    report["evidence_locations"] = {
+        str(i): dict(
+            trace_alias="trace-001", batch=1, line=None, resource=1, scope=1, span=i
+        )
+        for i in (1, 2, 3, 4, 5)
+    }
+    with pytest.raises(ValueError):
+        view.render(report)  # Missing unnamed error ordinals.
+    tools["unknown_name_error_ordinals"] = [1, 3]
+    html = view.render(report)
+    assert "Unnamed tool errors: 1 (ERROR) · trace-001" in html
+    assert "3 (ERROR) · trace-001 · batch 1, resource 1, scope 1, span 3" in html
+    for invalid in ([1], [1, 1], [3, 1], [True, 3], [1, 8], [1, 2], [1, 5]):
+        tools["unknown_name_error_ordinals"] = invalid
+        with pytest.raises(ValueError):
+            view.render(report)
+
+
 def test_nested_ambiguity_can_withhold_total_even_with_complete_coverage(report):
     report["model_calls"]["input_tokens"] = tokens(2, 0, None)
     report["tool_calls"]["tools"][0]["latency"] = latency(2, 0, None, 1, 2)

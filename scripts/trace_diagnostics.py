@@ -174,7 +174,7 @@ def decode(raw, *, node_budget=MAX_NODES):
 def decode_batches(raw, format):
     need(len(raw) <= MAX_BYTES, "FILE_TOO_LARGE")
     if format == "json":
-        yield decode(raw, node_budget=MAX_NODES)[0]
+        yield None, decode(raw, node_budget=MAX_NODES)[0]
         return
     need(format == "jsonl", "INVALID_FORMAT")
     # Count before splitting: do not allocate a huge list for a file of blank lines.
@@ -182,7 +182,7 @@ def decode_batches(raw, format):
     need(line_count <= MAX_LINES, "MAX_LINES_EXCEEDED")
     budget = MAX_NODES
     start = 0
-    while start < len(raw):
+    for line_number in range(1, line_count + 1):
         end = raw.find(b"\n", start)
         if end == -1:
             end = len(raw)
@@ -200,7 +200,7 @@ def decode_batches(raw, format):
             and "resourceLogs" not in document,
             "INVALID_OTLP_SHAPE",
         )
-        yield document
+        yield line_number, document
 
 
 def list_field(obj, key, *, optional=False):
@@ -410,21 +410,34 @@ def parse_span(raw, index):
 def flatten(documents):
     spans = []
     by_id = {}
+    trace_numbers = {}
+    locations = {}
     resource_count = scope_count = 0
-    for document in documents:
-        for resource in list_field(document, "resourceSpans"):
+    for batch, (line, document) in enumerate(documents, 1):
+        for r, resource in enumerate(list_field(document, "resourceSpans"), 1):
             resource_count += 1
             need(resource_count <= MAX_CONTAINER, "MAX_CONTAINER_EXCEEDED")
-            for scope in list_field(resource, "scopeSpans"):
+            for s, scope in enumerate(list_field(resource, "scopeSpans"), 1):
                 scope_count += 1
                 need(scope_count <= MAX_CONTAINER, "MAX_CONTAINER_EXCEEDED")
-                for raw in list_field(scope, "spans"):
+                for i, raw in enumerate(list_field(scope, "spans"), 1):
                     need(len(spans) < MAX_SPANS, "MAX_SPANS_EXCEEDED")
                     span = parse_span(raw, len(spans) + 1)
                     key = (span.trace_id, span.span_id)
                     need(key not in by_id, "DUPLICATE_SPAN_ID")
                     by_id[key] = span
                     spans.append(span)
+                    trace = trace_numbers.setdefault(
+                        span.trace_id, len(trace_numbers) + 1
+                    )
+                    locations[span.index] = {
+                        "trace_alias": f"trace-{trace:03d}",
+                        "batch": batch,
+                        "line": line,
+                        "resource": r,
+                        "scope": s,
+                        "span": i,
+                    }
     need(spans, "NO_SPANS")
     # Check cycles efficiently using completed ancestor walks. Missing parents
     # are legal in partial exports, reported rather than silently considered roots.
@@ -443,7 +456,7 @@ def flatten(documents):
             active.add(key)
             current = by_id.get((current.trace_id, current.parent_id))
         visited.update(active)
-    return spans, by_id, missing
+    return spans, by_id, missing, locations
 
 
 def latency(spans, *, ambiguous=False):
@@ -570,18 +583,23 @@ def tool_inventory(spans, by_id):
                     s.argument_encoding is not None for s in group
                 ),
                 "evidence": [s.index for s in group],
+                "evidence_error_ordinals": [s.index for s in group if s.status == 2],
                 "latency": latency(
                     group, ambiguous=any(nested[(s.trace_id, s.span_id)] for s in group)
                 ),
             }
         )
-    return {
+    inventory = {
         "observed_spans": len(tools),
         "known_name_spans": len(known),
         "unknown_name_spans": len(tools) - len(known),
         **status_counts(tools),
         "tools": rows,
     }
+    unnamed_errors = [s.index for s in tools if s.tool_name is None and s.status == 2]
+    if unnamed_errors:
+        inventory["unknown_name_error_ordinals"] = unnamed_errors
+    return inventory
 
 
 def report_template():
@@ -622,7 +640,7 @@ def report_template():
 def diagnose(raw, *, format="json"):
     result = report_template()
     try:
-        spans, by_id, missing = flatten(decode_batches(raw, format))
+        spans, by_id, missing, locations = flatten(decode_batches(raw, format))
         supported = [span for span in spans if span.operation in SUPPORTED_OPERATIONS]
         excluded = [s for s in spans if s.operation is OpenInference.UNSUPPORTED]
         if excluded:
@@ -644,6 +662,13 @@ def diagnose(raw, *, format="json"):
         }
         result["tool_calls"] = tool_inventory(supported, by_id)
         result["operation_status"] = operation_status(supported)
+        evidence = {
+            i for tool in result["tool_calls"]["tools"] for i in tool["evidence"]
+        }
+        evidence.update(result["tool_calls"].get("unknown_name_error_ordinals", []))
+        for row in result["operation_status"].values():
+            evidence.update(row["evidence_error_ordinals"])
+        result["evidence_locations"] = {str(i): locations[i] for i in sorted(evidence)}
         result["model_calls"] = {
             "observed_client_spans": len(clients),
             "excluded_nonclient_model_spans": len(model) - len(clients),
