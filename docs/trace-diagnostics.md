@@ -71,13 +71,24 @@ tool or agent counts. Both use the recorded OTLP status. Tool grouping uses
 nor [`tool.parameters`](https://github.com/Arize-ai/openinference/blob/main/spec/attributes/semantic-conventions.md#tool)
 is used as a call argument. OpenInference token totals are not inferred.
 
-A span labeled both `TOOL` and `execute_tool` counts once. The same applies to
-`AGENT` with `create_agent`, `invoke_agent` or `invoke_workflow`. Other dual
-labels, including `LLM` with `chat`, block the diagnostic, as do conflicting
-tool names or call IDs. Unsupported OpenInference kinds on separate spans
-are excluded with a warning when supported spans are present. The warning
-flags reported errors among the excluded spans. An export with no supported
-spans is blocked.
+When both attributes are present, the diagnostic counts each span once under
+its GenAI operation. It accepts the pairs emitted by
+[OpenInference Python 0.1.51](https://github.com/Arize-ai/openinference/blob/python-openinference-instrumentation-v0.1.51/python/openinference-instrumentation/src/openinference/instrumentation/_genai_conversion.py#L242-L256).
+
+| `openinference.span.kind` | `gen_ai.operation.name` |
+| --- | --- |
+| `AGENT` | `invoke_agent` |
+| `TOOL` | `execute_tool` |
+| `LLM` | `chat` or `text_completion` |
+| `EMBEDDING` | `embeddings` |
+| `RETRIEVER` | `retrieval` |
+
+Other pairs and conflicting tool names or call IDs block the diagnostic.
+For example, GenAI `create_agent` and `invoke_workflow` remain supported on
+their own, but pairing either with `AGENT` is ambiguous. Unsupported
+OpenInference kinds without a GenAI operation are excluded with a warning
+when supported spans are present. The warning flags reported errors among
+the excluded spans. An export with no supported spans is blocked.
 
 ## What remains untested
 

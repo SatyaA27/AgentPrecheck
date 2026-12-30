@@ -51,6 +51,16 @@ SUPPORTED_OPERATIONS = (
     MODEL_OPERATIONS | AGENT_OPERATIONS | OTHER_SUPPORTED_OPERATIONS | {"execute_tool"}
 )
 
+# Pairs emitted by openinference-instrumentation 0.1.51 with GenAI enabled.
+OPENINFERENCE_GENAI_PAIRS = {
+    ("AGENT", "invoke_agent"),
+    ("TOOL", "execute_tool"),
+    ("LLM", "chat"),
+    ("LLM", "text_completion"),
+    ("EMBEDDING", "embeddings"),
+    ("RETRIEVER", "retrieval"),
+}
+
 UNSUPPORTED_NOTE = "Unsupported OpenInference spans were excluded from these counts."
 UNSUPPORTED_ERROR_NOTE = "Excluded OpenInference spans include reported errors."
 
@@ -340,8 +350,7 @@ def resolve_operation(attrs):
     need(kind is not None, "INVALID_OPENINFERENCE_KIND")
     if "gen_ai.operation.name" in attrs:
         need(
-            (kind == "TOOL" and operation == "execute_tool")
-            or (kind == "AGENT" and operation in AGENT_OPERATIONS),
+            (kind, operation) in OPENINFERENCE_GENAI_PAIRS,
             "CONFLICTING_TRACE_CONVENTIONS",
         )
         return operation

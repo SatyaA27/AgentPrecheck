@@ -356,10 +356,86 @@ def test_openinference_agent_and_dual_labels_count_each_span_once():
     assert tools["tools"][0]["evidence"] == [3]
 
 
+def test_openinference_with_genai_agent_chat_and_tool():
+    report = analyze(
+        span(
+            1,
+            "invoke_agent",
+            name=None,
+            extra=[attr("openinference.span.kind", {"stringValue": "AGENT"})],
+        ),
+        span(
+            2,
+            "chat",
+            name=None,
+            parent=1,
+            kind=3,
+            code=1,
+            input_={"intValue": "12"},
+            extra=[
+                attr("openinference.span.kind", {"stringValue": "LLM"}),
+                attr("input.value", {"stringValue": SECRET}),
+            ],
+        ),
+        span(
+            3,
+            "execute_tool",
+            parent=1,
+            code=2,
+            extra=[
+                attr("openinference.span.kind", {"stringValue": "TOOL"}),
+                attr("tool.name", {"stringValue": SECRET}),
+            ],
+        ),
+    )
+    assert report["status"] == "DIAGNOSTIC_ONLY"
+    assert report["release_authorized"] is False
+    assert report["scope"]["genai_span_count"] == 3
+    assert report["operation_status"]["agent_spans"]["observed_spans"] == 1
+    assert report["operation_status"]["model_spans"]["reported_ok_spans"] == 1
+    assert report["model_calls"]["input_tokens"]["total"] == 12
+    assert report["model_calls"]["output_tokens"]["total"] is None
+    (tool,) = report["tool_calls"]["tools"]
+    assert tool["evidence_error_ordinals"] == [3]
+    assert report["evidence_locations"]["3"]["span"] == 3
+    assert diag.UNSUPPORTED_NOTE not in report["notes"]
+    for private in (SECRET, TRACE_1, f"{3:016x}"):
+        assert private not in json.dumps(report)
+
+
+@pytest.mark.parametrize(
+    ("kind", "operation", "group"),
+    [
+        ("LLM", "text_completion", "model_spans"),
+        ("EMBEDDING", "embeddings", "model_spans"),
+        ("RETRIEVER", "retrieval", "other_supported_spans"),
+    ],
+)
+def test_openinference_dual_labels_keep_native_status(kind, operation, group):
+    report = analyze(
+        span(
+            1,
+            operation,
+            name=None,
+            code=2,
+            extra=[attr("openinference.span.kind", {"stringValue": kind})],
+        )
+    )
+    assert report["operation_status"][group]["evidence_error_ordinals"] == [1]
+    assert report["model_calls"]["observed_client_spans"] == 0
+
+
 @pytest.mark.parametrize(
     ("operation", "kind", "extra"),
     [
         ("chat", "TOOL", []),
+        ("create_agent", "AGENT", []),
+        ("invoke_workflow", "AGENT", []),
+        ("generate_content", "LLM", []),
+        ("execute_tool", "LLM", []),
+        ("embeddings", "LLM", []),
+        ("chat", "EMBEDDING", []),
+        ("chat", "RETRIEVER", []),
         ("execute_tool", "AGENT", []),
         ("execute_tool", "CHAIN", []),
         ("execute_tool", "TOOL", [attr("tool.name", {"stringValue": "other"})]),
