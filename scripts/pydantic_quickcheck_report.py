@@ -14,7 +14,7 @@ import workflow_contract as wf
 from workflow_starter import prepare_contract
 from quickcheck_pack import CASES, FIXTURE_REVISION, checks
 from quickcheck_observation import project
-from hermes_quickcheck_report import finalize_report
+from hermes_quickcheck_report import finalize_report, missing_capture
 
 WORKFLOW = "pydantic-ticket-quickcheck"
 VERSION = "2.84.0"
@@ -144,6 +144,7 @@ def evaluate(
     model,
     *,
     runtime_image,
+    reasons=None,
     candidate_id=None,
     baseline_dir=None,
     pin_baseline=False,
@@ -181,9 +182,13 @@ def evaluate(
     wf.write_report(contract_path, contract)
     _, contract_hash = wf.read_json(contract_path)
     results, main_usage = [], []
+    details = {}
     for case in CASES:
         if set(captures) - set(CASES):
             row, usage = blocked(case, "unexpected-capture-case")
+        elif captures.get(case) is None:
+            row, details[case] = missing_capture(case, reasons)
+            usage = None
         else:
             row, usage = observe(case, captures.get(case), model, evidence)
         results.append(row)
@@ -214,6 +219,7 @@ def evaluate(
         model,
         baseline_dir=baseline_dir,
         pin_baseline=pin_baseline,
+        blocker_details=details,
         runtime_scope="Prototype isolated Pydantic AI SDK and synthetic ticket fixture only; real customer agent configuration, tools and deployment safety not tested.",
         main_usage=main_usage,
     )

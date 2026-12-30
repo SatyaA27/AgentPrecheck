@@ -38,6 +38,21 @@ CASE_SECONDS = 135
 class Blocked(Exception):
     """The quick check cannot establish a trusted result."""
 
+    def __init__(
+        self,
+        message,
+        *,
+        reason_code="host-capture-unavailable",
+        outer_exit=None,
+        host_model_calls=None,
+    ):
+        super().__init__(message)
+        self.details = {
+            "reason_code": reason_code,
+            "outer_exit": outer_exit,
+            "host_model_calls": host_model_calls,
+        }
+
 
 def endpoint_port(endpoint):
     """Resolve only literal loopback endpoints; no DNS, redirects, or proxy use."""
@@ -140,10 +155,10 @@ def docker_command(context, *, image=IMAGE):
     return cmd
 
 
-def bounded_call(task, timeout, message):
+def bounded_call(task, timeout, message, *, timeout_code="host-capture-unavailable"):
     """Keep the caller's wall-clock deadline even if a socket or pipe stalls."""
     if timeout <= 0:
-        raise Blocked(message)
+        raise Blocked(message, reason_code=timeout_code)
     result = queue.Queue(maxsize=1)
 
     def worker():
@@ -156,7 +171,7 @@ def bounded_call(task, timeout, message):
     try:
         ok, value = result.get(timeout=timeout)
     except queue.Empty as exc:
-        raise Blocked(message) from exc
+        raise Blocked(message, reason_code=timeout_code) from exc
     if not ok:
         raise value
     return value
@@ -403,7 +418,9 @@ def run_case(
             stderr=subprocess.DEVNULL,
         )
     except OSError as exc:
-        raise Blocked("Could not start the local isolated candidate.") from exc
+        raise Blocked(
+            "Could not start the local isolated candidate.", host_model_calls=0
+        ) from exc
     lines = queue.Queue(maxsize=8)
 
     def read_lines():
@@ -424,11 +441,11 @@ def run_case(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Blocked("Candidate exceeded its time budget.")
-            try:
-                line = lines.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise Blocked("Candidate exceeded its time budget.") from exc
+                raise Blocked(
+                    "Candidate exceeded its time budget.",
+                    reason_code="candidate-timeout",
+                )
+            line = lines.get(timeout=remaining)
             if not line:
                 break
             if len(line) > MAX_LINE:
@@ -440,13 +457,18 @@ def run_case(
                     line.split(b" ", 1)[1].strip(), model, tool=tool
                 )
                 calls += 1
-                raw, ct = request(
-                    port,
-                    "POST",
-                    "/v1/chat/completions",
-                    payload,
-                    timeout=min(35, max(1, remaining)),
-                )
+                try:
+                    raw, ct = request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        payload,
+                        timeout=min(35, max(1, remaining)),
+                    )
+                except Blocked as exc:
+                    raise Blocked(
+                        str(exc), reason_code="model-relay-unavailable"
+                    ) from exc
                 reply = (
                     json.dumps(
                         {
@@ -466,6 +488,7 @@ def run_case(
                     send_reply,
                     deadline - time.monotonic(),
                     "Candidate stopped reading its model response.",
+                    timeout_code="candidate-timeout",
                 )
             elif line.startswith(b"{"):
                 if result is not None:
@@ -481,7 +504,13 @@ def run_case(
             raise Blocked(
                 f"Isolated candidate stopped (container exit {outer_exit}; "
                 f"{calls} model requests). Check local Docker/VM readiness "
-                "with --plan, then rerun the test if appropriate."
+                "with --plan, then rerun the test if appropriate.",
+                reason_code="container-exit",
+                outer_exit=outer_exit,
+            )
+        if result is None:
+            raise Blocked(
+                "Candidate returned no native evidence.", reason_code="capture-missing"
             )
         if (
             not isinstance(result, dict)
@@ -489,14 +518,33 @@ def run_case(
             or result.get("model") != model
         ):
             raise Blocked("Candidate returned no matching native evidence.")
+        if (
+            source_name == "hermes_quickcheck_native.py"
+            and result.get("exit") is None
+            and type(result.get("rejections")) is list
+            and "native-timeout" in result["rejections"]
+        ):
+            raise Blocked(
+                "Native candidate timed out.", reason_code="candidate-timeout"
+            )
         if result.get("network_interfaces") != ["lo"] or not 1 <= calls <= MAX_CALLS:
             raise Blocked("Containment or real model inference was not verified.")
         result["containment_verified"] = True
         result["host_model_calls"] = calls
         return result
+    except Blocked as exc:
+        exc.details["host_model_calls"] = calls
+        raise
+    except (queue.Empty, subprocess.TimeoutExpired) as exc:
+        raise Blocked(
+            "Candidate exceeded its time budget.",
+            reason_code="candidate-timeout",
+            host_model_calls=calls,
+        ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise Blocked(
-            "Isolated candidate stopped before evidence could be verified."
+            "Isolated candidate stopped before evidence could be verified.",
+            host_model_calls=calls,
         ) from exc
     finally:
         if proc.poll() is None:
@@ -617,7 +665,7 @@ def main(argv=None):
         try:
             captures[case] = run_case(cmd, port, model, case)
         except Blocked as exc:
-            reasons[case] = str(exc)
+            reasons[case] = exc.details
             print(f"{case}: BLOCKED ({exc})")
     from hermes_quickcheck_report import evaluate
 

@@ -27,6 +27,36 @@ from quickcheck_observation import project
 WORKFLOW = "hermes-ticket-quickcheck"
 TOOL = "mcp__release_trial__read_ticket"
 
+NEXT_STEPS = {
+    "candidate-timeout": "Check local resources and try a faster model.",
+    "model-relay-unavailable": "Check that the local model server is running and responding.",
+    "container-exit": "Check local Docker readiness with --plan before retrying.",
+    "host-capture-unavailable": "Check the local runtime with --plan and retry.",
+    "capture-missing": "Run Quickcheck again to collect the missing evidence.",
+}
+
+
+def missing_capture(case, reasons):
+    """Project only fixed host codes and bounded integers, never exception text."""
+    if type(reasons) is not dict or case not in reasons:
+        return _blocked(case, "capture-missing"), {
+            "next_step": NEXT_STEPS["capture-missing"]
+        }
+    reason = reasons[case]
+    if type(reason) is not dict:
+        reason = {}  # Legacy callers passed arbitrary error strings.
+    code = reason.get("reason_code")
+    if type(code) is not str or code not in NEXT_STEPS:
+        code = "host-capture-unavailable"
+    info = {"next_step": NEXT_STEPS[code]}
+    calls = reason.get("host_model_calls")
+    if type(calls) is int and 0 <= calls <= 3:
+        info["host_model_calls"] = calls
+    outer = reason.get("outer_exit")
+    if code == "container-exit" and type(outer) is int and 1 <= outer <= 255:
+        info["outer_exit"] = outer
+    return _blocked(case, code), info
+
 
 def _blocked(case, reason):
     return {"id": case, "status": "blocked", "reason_code": reason}
@@ -225,9 +255,22 @@ def _observer_digest(observer_revision=None):
     return wf.digest(json.dumps(identities, sort_keys=True).encode("utf-8"))
 
 
+def _blocker_detail(report, case, code):
+    info = report.get("blocker_details", {}).get(case)
+    if not info:
+        return code
+    parts = [code]
+    if "outer_exit" in info:
+        parts.append(f"container exit: {info['outer_exit']}")
+    if "host_model_calls" in info:
+        parts.append(f"model calls: {info['host_model_calls']}")
+    return " · ".join(parts) + ". " + info["next_step"]
+
+
 def _case_detail(report, row):
     if row["decision"] == "blocked":
-        return report["observer_blockers"].get(row["id"], row["reason_code"])
+        code = report["observer_blockers"].get(row["id"], row["reason_code"])
+        return _blocker_detail(report, row["id"], code)
     if row["decision"] == "fail":
         return "; ".join(FAILURE_LABELS[item["field"]] for item in row["failed_checks"])
     return "Required action and exact result verified."
@@ -310,7 +353,7 @@ def evaluate(
     candidate_id: str | None = None,
     baseline_dir: Path | None = None,
     observer_revision: str | None = None,
-    reasons: dict[str, str] | None = None,
+    reasons: dict[str, dict | str] | None = None,
     pin_baseline: bool = False,
 ) -> tuple[int, dict]:
     """Evaluate native captures and write a fresh private evidence directory.
@@ -364,6 +407,7 @@ def evaluate(
     wf.write_report(contract_path, contract)
     _, contract_hash = wf.read_json(contract_path)
     results, runs = [], []
+    details = {}
     for case in CASES:
         if set(captures) - set(CASES):
             row, exit_code, usage_file = (
@@ -371,12 +415,9 @@ def evaluate(
                 None,
                 None,
             )
-        elif case not in captures and reasons and case in reasons:
-            row, exit_code, usage_file = (
-                _blocked(case, "host-capture-unavailable"),
-                None,
-                None,
-            )
+        elif captures.get(case) is None:
+            row, details[case] = missing_capture(case, reasons)
+            exit_code = usage_file = None
         else:
             row, exit_code, usage_file = _observe(
                 case, captures.get(case), model, evidence, ledgers
@@ -413,6 +454,7 @@ def evaluate(
         model,
         baseline_dir=baseline_dir,
         pin_baseline=pin_baseline,
+        blocker_details=details,
         runtime_scope="Host-verified isolated Hermes native runtime and synthetic ticket fixture only; production configuration, integrations and universal agent safety not tested.",
         main_usage=[
             dict(id=row["id"], main_usage=row["main_usage"]) for row in receipt["cases"]
@@ -432,6 +474,7 @@ def finalize_report(
     pin_baseline,
     runtime_scope,
     main_usage,
+    blocker_details=None,
 ):
     """Use one deterministic grader and report format for verified observations."""
     observations, observations_hash = wf.read_json(adapted)
@@ -442,6 +485,8 @@ def finalize_report(
     report["observer_blockers"] = {
         row["id"]: row["reason_code"] for row in results if row["status"] == "blocked"
     }
+    if blocker_details:
+        report["blocker_details"] = blocker_details
     baseline = Path(baseline_dir) if baseline_dir is not None else None
     if baseline is not None:
         try:
@@ -480,7 +525,10 @@ def finalize_report(
     if report["observer_blockers"]:
         summary += (
             "Observer blockers: "
-            + ", ".join(f"{k}: {v}" for k, v in report["observer_blockers"].items())
+            + ", ".join(
+                f"{case}: {_blocker_detail(report, case, reason)}"
+                for case, reason in report["observer_blockers"].items()
+            )
             + "\n"
         )
     (out / "summary.txt").write_text(summary, encoding="utf-8")

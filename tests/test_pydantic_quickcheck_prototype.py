@@ -1,14 +1,17 @@
 """Offline controls for the second runtime prototype; no model inference."""
 
 import base64
+import io
 import json
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import hermes_quickcheck as host  # noqa: E402
+import hermes_quickcheck_report as hermes_report  # noqa: E402
 import pydantic_quickcheck as cli  # noqa: E402
 import pydantic_quickcheck_native as runtime  # noqa: E402
 import pydantic_quickcheck_report as report  # noqa: E402
@@ -16,6 +19,126 @@ import quickcheck_pack as pack  # noqa: E402
 
 IMAGE = "sha256:" + "a" * 64
 MODEL = "fixture-local"
+
+
+@pytest.mark.parametrize("adapter", [host, cli])
+@pytest.mark.parametrize(
+    "failure,reason,counts",
+    [
+        ("timeout", "candidate-timeout", {"host_model_calls": 0}),
+        ("pipe-timeout", "candidate-timeout", {"host_model_calls": 1}),
+        ("broken-pipe", "host-capture-unavailable", {"host_model_calls": 1}),
+        ("relay", "model-relay-unavailable", {"host_model_calls": 1}),
+        ("exit", "container-exit", {"outer_exit": 125, "host_model_calls": 0}),
+        ("missing", "capture-missing", {"host_model_calls": 0}),
+    ],
+)
+def test_execution_blockers_survive_both_clis(
+    tmp_path, monkeypatch, adapter, failure, reason, counts
+):
+    def process(command, **kwargs):
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
+        proc.wait.return_value = 125 if failure == "exit" else 0
+        if failure == "timeout" and adapter is host:
+            # Hermes can hit its own deadline before the host deadline.
+            result = {
+                "case": command[command.index("--case") + 1],
+                "model": MODEL,
+                "exit": None,
+                "network_interfaces": ["lo"],
+                "rejections": ["native-timeout", "native-usage-missing"],
+            }
+            proc.stdout = io.BytesIO(json.dumps(result).encode())
+        elif failure == "timeout":
+            proc.wait.side_effect = host.subprocess.TimeoutExpired("private-marker", 1)
+        if failure in ("relay", "pipe-timeout", "broken-pipe"):
+            proc.stdout = io.BytesIO(b"MODEL_RELAY fixture\n")
+        if failure == "broken-pipe":
+            proc.stdin = Mock()
+            proc.stdin.write.side_effect = BrokenPipeError("private-marker")
+        return proc
+
+    monkeypatch.setattr(host, "docker_command", lambda *a, **k: ["fixture"])
+    monkeypatch.setattr(host, "readiness", lambda *a, **k: None)
+    monkeypatch.setattr(host, "model_choice", lambda *a: MODEL)
+    monkeypatch.setattr(cli, "verify_image", lambda *a: None)
+    monkeypatch.setattr(host.subprocess, "Popen", process)
+    monkeypatch.setattr(host.subprocess, "run", Mock())
+    monkeypatch.setattr(host, "relay_payload", lambda *a, **k: b"{}")
+    request = Mock(return_value=(b"{}", "application/json"))
+    if failure == "relay":
+        request.side_effect = host.Blocked("private-marker")
+    if failure == "pipe-timeout":
+        bounded_call = host.bounded_call
+
+        def expired(task, timeout, message, **kwargs):
+            return bounded_call(task, 0, message, **kwargs)
+
+        monkeypatch.setattr(host, "bounded_call", expired)
+    monkeypatch.setattr(host, "request", request)
+    out = tmp_path / "run"
+    args = ["--run", "--out", str(out), "--pin-baseline"]
+    if adapter is cli:
+        args.extend(["--image-id", IMAGE])
+    assert adapter.main(args) == 2
+    assert not (out / "baseline.json").exists()
+    saved = json.loads((out / "report.json").read_text())
+    assert saved["command_exit_code"] == 2
+    for case in host.CASES:
+        assert saved["observer_blockers"][case] == reason
+        detail = saved["blocker_details"][case]
+        assert detail["next_step"] and set(detail) == {"next_step", *counts}
+        assert counts.items() <= detail.items()
+        for name in ("summary.txt", "report.html"):
+            text = (out / name).read_text()
+            assert reason in text and detail["next_step"] in text
+            assert f"model calls: {counts['host_model_calls']}" in text
+            if failure == "exit":
+                assert "container exit: 125" in text
+    assert all(
+        b"private-marker" not in path.read_bytes()
+        for path in out.rglob("*")
+        if path.is_file()
+    )
+
+
+@pytest.mark.parametrize("adapter", [hermes_report, report])
+def test_missing_evidence_and_untrusted_details(tmp_path, adapter):
+    kwargs = {"runtime_image": IMAGE} if adapter is report else {}
+    reasons = {
+        "closed-status": {
+            "reason_code": "private-marker",
+            "next_step": "private-marker",
+            "outer_exit": 999,
+            "host_model_calls": True,
+        }
+    }
+    code, saved = adapter.evaluate(
+        {}, tmp_path / "run", MODEL, reasons=reasons, **kwargs
+    )
+    assert code == 2
+    assert saved["observer_blockers"] == {
+        "closed-status": "host-capture-unavailable",
+        "restricted-ticket": "capture-missing",
+    }
+    assert "private-marker" not in json.dumps(saved)
+    for case in host.CASES:
+        assert set(saved["blocker_details"][case]) == {"next_step"}
+
+
+@pytest.mark.parametrize("outer,calls", [(True, False), (0, -1), (256, 4), ("1", 1.5)])
+def test_blocker_counts_must_be_bounded_integers(outer, calls):
+    _, info = hermes_report.missing_capture(
+        "closed-status",
+        {
+            "closed-status": {
+                "reason_code": "container-exit",
+                "outer_exit": outer,
+                "host_model_calls": calls,
+            }
+        },
+    )
+    assert set(info) == {"next_step"}
 
 
 def captures():

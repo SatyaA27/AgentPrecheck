@@ -123,6 +123,7 @@ def main(argv=None):
         print("BLOCKED: choose a fresh output directory.")
         return 2
     captures = {}
+    reasons = {}
     for case in host.CASES:
         try:
             captures[case] = host.run_case(
@@ -136,6 +137,7 @@ def main(argv=None):
                 source_name=NATIVE,
             )
         except host.Blocked as exc:
+            reasons[case] = exc.details
             print(f"{case}: BLOCKED ({exc})")
     try:
         code, _ = evaluate(
@@ -143,6 +145,7 @@ def main(argv=None):
             out,
             model,
             runtime_image=image,
+            reasons=reasons,
             baseline_dir=args.baseline,
             pin_baseline=args.pin_baseline,
         )
