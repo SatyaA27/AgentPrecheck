@@ -1,7 +1,7 @@
 # Diagnose a recorded agent run (experimental)
 
 **Who this is for:** engineers who already have a runnable, tool-using agent and
-an OpenTelemetry GenAI trace export. If an agent fails a task, this gives a local
+an OpenTelemetry GenAI or OpenInference trace export. If an agent fails a task, this gives a local
 first look at where the recorded operation failed or repeated and whether
 resource telemetry is present. It is not a scanner of arbitrary chat windows
 or an installation inventory.
@@ -48,6 +48,23 @@ are ambiguous and totals are withheld. Missing, invalid or ambiguous values
 are unknown. Span-duration sums are not end-to-end wall-clock latency.
 Token counts come from instrumentation and may be estimates; monetary cost
 and total agent usage are not inferred.
+
+## OpenInference spans
+
+The same OTLP commands accept explicit [OpenInference span kinds](https://github.com/Arize-ai/openinference/blob/main/spec/general/span-kinds.md).
+`openinference.span.kind` must be `TOOL` or `AGENT` to contribute to the
+tool or agent counts. Both use the recorded OTLP status. Tool grouping uses
+`tool.name` and repeat detection can use `tool.id`. Neither `input.value`
+nor [`tool.parameters`](https://github.com/Arize-ai/openinference/blob/main/spec/attributes/semantic-conventions.md#tool)
+is used as a call argument. OpenInference token totals are not inferred.
+
+A span labeled both `TOOL` and `execute_tool` counts once. The same applies to
+`AGENT` with `create_agent`, `invoke_agent` or `invoke_workflow`. Other dual
+labels, including `LLM` with `chat`, block the diagnostic, as do conflicting
+tool names or call IDs. Unsupported OpenInference kinds on separate spans
+are excluded with a warning when supported spans are present. The warning
+flags reported errors among the excluded spans. An export with no supported
+spans is blocked.
 
 ## What remains untested
 

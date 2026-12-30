@@ -49,6 +49,9 @@ BLOCKED_REASONS = {
     "DUPLICATE_SPAN_ID",
     "NO_SPANS",
     "NO_SUPPORTED_GENAI_SPANS",
+    "INVALID_OPENINFERENCE_KIND",
+    "UNSUPPORTED_OPENINFERENCE_KIND",
+    "CONFLICTING_TRACE_CONVENTIONS",
     "INPUT_UNAVAILABLE",
     "REMOTE_PATH_UNSUPPORTED",
 }
@@ -511,6 +514,16 @@ safety, permission, or release judgment has been made.</p></header>
         error_details.append(
             f"Reported tool error spans: {number(errors)}. See tool details."
         )
+    # Only these fixed warnings from trace_diagnostics.py may appear in HTML.
+    warnings = [
+        message
+        for message in (
+            "Unsupported OpenInference spans were excluded from these counts.",
+            "Excluded OpenInference spans include reported errors.",
+        )
+        if message in v["notes"]
+    ]
+    error_details.extend(warnings)
     priorities = (
         [" ".join(error_details)]
         if error_details
@@ -581,8 +594,9 @@ safety, permission, or release judgment has been made.</p></header>
         if missing_details
         else "<p>No additional coverage gaps were recorded in these fields.</p>"
     )
+    qualifier = "supported " if warnings else ""
     summary = (
-        f"{number(total_errors)} span{'s' if total_errors != 1 else ''} with recorded errors"
+        f"{number(total_errors)} {qualifier}span{'s' if total_errors != 1 else ''} with recorded errors"
         f" · {number(repeated_args)} repeated argument encoding{'s' if repeated_args != 1 else ''}"
         " · task completion unverified"
     )
@@ -659,7 +673,7 @@ safety, permission, or release judgment has been made.</p></header>
 <details><summary>Recording gaps and limitations</summary>{detail_html}</details>
 </section>
 <section aria-labelledby="operations"><h2 id="operations">Recorded operation status</h2>
-<p>Agent operations cover creation, invocation and workflow spans; model operations include client and wrapper spans.
+<p>Agent operations cover creation, invocation, workflow and OpenInference AGENT spans. Model operations include client and wrapper spans.
 Other supported operations include retrieval. Tool spans are counted separately below.
 An error here is an instrumented status, not proof of task failure.</p>
 {operation_table}
@@ -672,7 +686,7 @@ Token values come from the supplied instrumentation and may be estimates, not bi
 <section aria-labelledby="tools"><h2 id="tools">Observed tool calls</h2>
 <p>{number(tools["known_name_spans"])} named spans, {number(tools["unknown_name_spans"])} unnamed spans.
 Status is what the trace reports, not an independent action verdict.
-{("No tool error status was recorded." if not errors else "")}
+{("No tool error status was recorded." if not errors and not warnings else "")}
 Repeated tool-name spans within the same trace: {number(repeated)}.</p>
 {tool_table}
 </section>

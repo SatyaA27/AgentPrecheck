@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -31,12 +32,27 @@ MAX_UINT64 = 2**64 - 1
 MAX_INT64 = 2**63 - 1
 SCHEMA = "agentprecheck.trace-diagnostics.v1"
 
+
+class OpenInference(Enum):
+    # Internal markers cannot collide with a native operation name.
+    AGENT = "AGENT"
+    UNSUPPORTED = "UNSUPPORTED"
+
+
 MODEL_OPERATIONS = {"chat", "text_completion", "generate_content", "embeddings"}
-AGENT_OPERATIONS = {"create_agent", "invoke_agent", "invoke_workflow"}
+AGENT_OPERATIONS = {
+    "create_agent",
+    "invoke_agent",
+    "invoke_workflow",
+    OpenInference.AGENT,
+}
 OTHER_SUPPORTED_OPERATIONS = {"retrieval"}
 SUPPORTED_OPERATIONS = (
     MODEL_OPERATIONS | AGENT_OPERATIONS | OTHER_SUPPORTED_OPERATIONS | {"execute_tool"}
 )
+
+UNSUPPORTED_NOTE = "Unsupported OpenInference spans were excluded from these counts."
+UNSUPPORTED_ERROR_NOTE = "Excluded OpenInference spans include reported errors."
 
 NOTES = [
     "One local OTLP/JSON or JSONL export; no agent execution, model calls or network access.",
@@ -304,7 +320,7 @@ class Span:
     trace_id: str
     span_id: str
     parent_id: str | None
-    operation: str | None
+    operation: str | OpenInference | None
     kind: int
     status: int
     duration: int | None
@@ -314,6 +330,34 @@ class Span:
     argument_encoding: str | None
     input_tokens: int | None
     output_tokens: int | None
+
+
+def resolve_operation(attrs):
+    operation = string_attr(attrs, "gen_ai.operation.name")
+    if "openinference.span.kind" not in attrs:
+        return operation
+    kind = string_attr(attrs, "openinference.span.kind")
+    need(kind is not None, "INVALID_OPENINFERENCE_KIND")
+    if "gen_ai.operation.name" in attrs:
+        need(
+            (kind == "TOOL" and operation == "execute_tool")
+            or (kind == "AGENT" and operation in AGENT_OPERATIONS),
+            "CONFLICTING_TRACE_CONVENTIONS",
+        )
+        return operation
+    if kind == "TOOL":
+        return "execute_tool"
+    if kind == "AGENT":
+        return OpenInference.AGENT
+    return OpenInference.UNSUPPORTED
+
+
+def tool_attr(attrs, native, openinference):
+    if "openinference.span.kind" not in attrs or openinference not in attrs:
+        return string_attr(attrs, native)
+    if native in attrs:
+        need(attrs[native] == attrs[openinference], "CONFLICTING_TRACE_CONVENTIONS")
+    return string_attr(attrs, openinference)
 
 
 def parse_span(raw, index):
@@ -329,11 +373,11 @@ def parse_span(raw, index):
     status = status.get("code", 0)
     need(type(status) is int and status in range(3), "INVALID_SPAN_STATUS")
     attrs = extract_attributes(raw)
-    operation = string_attr(attrs, "gen_ai.operation.name")
+    operation = resolve_operation(attrs)
     tool_name = tool_call_id = encoding = None
     if operation == "execute_tool":
-        tool_name = string_attr(attrs, "gen_ai.tool.name")
-        tool_call_id = string_attr(attrs, "gen_ai.tool.call.id")
+        tool_name = tool_attr(attrs, "gen_ai.tool.name", "tool.name")
+        tool_call_id = tool_attr(attrs, "gen_ai.tool.call.id", "tool.id")
         argument = attrs.get("gen_ai.tool.call.arguments")
         if valid_argument(argument):
             # Compare exact typed encoding only, in memory. Never serialize it
@@ -580,6 +624,12 @@ def diagnose(raw, *, format="json"):
     try:
         spans, by_id, missing = flatten(decode_batches(raw, format))
         supported = [span for span in spans if span.operation in SUPPORTED_OPERATIONS]
+        excluded = [s for s in spans if s.operation is OpenInference.UNSUPPORTED]
+        if excluded:
+            need(supported, "UNSUPPORTED_OPENINFERENCE_KIND")
+            result["notes"].append(UNSUPPORTED_NOTE)
+            if any(s.status == 2 for s in excluded):
+                result["notes"].append(UNSUPPORTED_ERROR_NOTE)
         need(supported, "NO_SUPPORTED_GENAI_SPANS")
         model = [span for span in supported if span.operation in MODEL_OPERATIONS]
         clients = [span for span in model if span.kind == 3]  # SPAN_KIND_CLIENT
@@ -635,6 +685,9 @@ def print_summary(report):
     print(
         f"DIAGNOSTIC ONLY: {scope['trace_count']} trace(s), {scope['span_count']} recorded spans."
     )
+    for warning in (UNSUPPORTED_NOTE, UNSUPPORTED_ERROR_NOTE):
+        if warning in report["notes"]:
+            print(warning)
     print(
         f"Tool spans: {calls['observed_spans']}; reported errors: {calls['reported_error_spans']}; "
         f"status unknown: {calls['unset_or_missing_status_spans']}."
